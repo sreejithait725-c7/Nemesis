@@ -907,96 +907,339 @@ function ResultPage() {
     opacity: 0.95,
   };
 
-  const occupiedSet = new Set(
-    [...selectedCrimeCells, ...selectedObstacleCells].map((c) => `${c.row}-${c.col}`)
+  const keyOf = (row, col) => `${row}-${col}`;
+
+  const obstacleSet = useMemo(
+    () => new Set(selectedObstacleCells.map((c) => keyOf(c.row, c.col))),
+    [selectedObstacleCells]
   );
 
-  const findFreeCells = (count) => {
-    const free = [];
-    for (let r = 0; r < gridRows; r++) {
-      for (let c = 0; c < gridCols; c++) {
-        const key = `${r}-${c}`;
-        if (!occupiedSet.has(key)) {
-          free.push({ row: r, col: c });
+  const crimeSet = useMemo(
+    () => new Set(selectedCrimeCells.map((c) => keyOf(c.row, c.col))),
+    [selectedCrimeCells]
+  );
+
+  const occupiedSet = useMemo(
+    () =>
+      new Set([
+        ...selectedCrimeCells.map((c) => keyOf(c.row, c.col)),
+        ...selectedObstacleCells.map((c) => keyOf(c.row, c.col)),
+      ]),
+    [selectedCrimeCells, selectedObstacleCells]
+  );
+
+  const inBounds = (row, col) =>
+    row >= 0 && row < gridRows && col >= 0 && col < gridCols;
+
+  const manhattan = (a, b) => Math.abs(a.row - b.row) + Math.abs(a.col - b.col);
+
+  const euclidean = (a, b) => Math.hypot(a.row - b.row, a.col - b.col);
+
+  const getNeighbors = (row, col) => {
+    const candidates = [
+      { row: row - 1, col },
+      { row: row + 1, col },
+      { row, col: col - 1 },
+      { row, col: col + 1 },
+    ];
+
+    return candidates.filter(
+      (cell) =>
+        inBounds(cell.row, cell.col) &&
+        !obstacleSet.has(keyOf(cell.row, cell.col))
+    );
+  };
+
+  const reconstructPath = (cameFrom, currentKey) => {
+    const path = [];
+    let cursor = currentKey;
+
+    while (cursor) {
+      const [row, col] = cursor.split("-").map(Number);
+      path.push({ row, col });
+      cursor = cameFrom.get(cursor);
+    }
+
+    return path.reverse();
+  };
+
+  const runAStar = (start, goal) => {
+    const startKey = keyOf(start.row, start.col);
+    const goalKey = keyOf(goal.row, goal.col);
+
+    if (obstacleSet.has(startKey) || obstacleSet.has(goalKey)) return null;
+
+    const openSet = new Set([startKey]);
+    const cameFrom = new Map();
+
+    const gScore = new Map();
+    gScore.set(startKey, 0);
+
+    const fScore = new Map();
+    fScore.set(startKey, manhattan(start, goal));
+
+    while (openSet.size > 0) {
+      let currentKey = null;
+      let currentBest = Infinity;
+
+      for (const key of openSet) {
+        const score = fScore.get(key) ?? Infinity;
+        if (score < currentBest) {
+          currentBest = score;
+          currentKey = key;
+        }
+      }
+
+      if (!currentKey) return null;
+      if (currentKey === goalKey) return reconstructPath(cameFrom, currentKey);
+
+      openSet.delete(currentKey);
+
+      const [currentRow, currentCol] = currentKey.split("-").map(Number);
+
+      for (const neighbor of getNeighbors(currentRow, currentCol)) {
+        const neighborKey = keyOf(neighbor.row, neighbor.col);
+        const tentativeG = (gScore.get(currentKey) ?? Infinity) + 1;
+
+        if (tentativeG < (gScore.get(neighborKey) ?? Infinity)) {
+          cameFrom.set(neighborKey, currentKey);
+          gScore.set(neighborKey, tentativeG);
+          fScore.set(neighborKey, tentativeG + manhattan(neighbor, goal));
+          openSet.add(neighborKey);
         }
       }
     }
-    return free.slice(0, count);
+
+    return null;
   };
 
-  const getPredictedCells = () => {
+  const candidateCells = useMemo(() => {
+    const cells = [];
+
+    for (let row = 0; row < gridRows; row++) {
+      for (let col = 0; col < gridCols; col++) {
+        const key = keyOf(row, col);
+        if (!occupiedSet.has(key)) {
+          cells.push({ row, col });
+        }
+      }
+    }
+
+    return cells;
+  }, [gridRows, gridCols, occupiedSet]);
+
+  const crimeCentroid = useMemo(() => {
+    if (selectedCrimeCells.length === 0) {
+      return {
+        row: (gridRows - 1) / 2,
+        col: (gridCols - 1) / 2,
+      };
+    }
+
+    const rowSum = selectedCrimeCells.reduce((sum, cell) => sum + cell.row, 0);
+    const colSum = selectedCrimeCells.reduce((sum, cell) => sum + cell.col, 0);
+
+    return {
+      row: rowSum / selectedCrimeCells.length,
+      col: colSum / selectedCrimeCells.length,
+    };
+  }, [selectedCrimeCells, gridRows, gridCols]);
+
+  const candidateScores = useMemo(() => {
+    if (candidateCells.length === 0) return [];
+
+    if (selectedCrimeCells.length === 0) {
+      return candidateCells.map((cell) => ({
+        ...cell,
+        score: 0,
+        normalizedScore: 0,
+        reachableCrimeCount: 0,
+        reachabilityRatio: 0,
+        averagePathDistance: Infinity,
+        averageEuclideanDistance: Infinity,
+      }));
+    }
+
+    const bufferZone = Math.max(2, Math.round(Math.min(gridRows, gridCols) / 5));
+    const distanceDecayExponent = 1.2;
+    const bufferExponent = 1.6;
+
+    const scored = candidateCells.map((candidate) => {
+      let rossmoScore = 0;
+      let reachableCrimeCount = 0;
+      let totalPathDistance = 0;
+      let totalEuclideanDistance = 0;
+
+      for (const crime of selectedCrimeCells) {
+        const path = runAStar(candidate, crime);
+
+        if (!path || path.length === 0) continue;
+
+        const pathDistance = path.length - 1;
+        const straightDistance = euclidean(candidate, crime);
+
+        reachableCrimeCount += 1;
+        totalPathDistance += pathDistance;
+        totalEuclideanDistance += straightDistance;
+
+        let contribution;
+
+        if (pathDistance <= bufferZone) {
+          contribution =
+            0.35 / Math.pow(bufferZone - pathDistance + 1, bufferExponent);
+        } else {
+          contribution =
+            1 / Math.pow(pathDistance + 1, distanceDecayExponent);
+        }
+
+        rossmoScore += contribution;
+      }
+
+      const centroidDistance = euclidean(candidate, crimeCentroid);
+      const centroidBonus = 1 / (1 + centroidDistance);
+
+      const accessibleNeighborRatio =
+        getNeighbors(candidate.row, candidate.col).length / 4;
+      const accessibilityBonus = 0.65 + accessibleNeighborRatio * 0.35;
+
+      const reachabilityRatio =
+        selectedCrimeCells.length > 0
+          ? reachableCrimeCount / selectedCrimeCells.length
+          : 0;
+
+      const averagePathDistance =
+        reachableCrimeCount > 0 ? totalPathDistance / reachableCrimeCount : Infinity;
+
+      const averageEuclideanDistance =
+        reachableCrimeCount > 0
+          ? totalEuclideanDistance / reachableCrimeCount
+          : Infinity;
+
+      const score =
+        rossmoScore *
+        (0.8 + centroidBonus * 0.4) *
+        accessibilityBonus *
+        (0.35 + reachabilityRatio * 0.65);
+
+      return {
+        ...candidate,
+        score,
+        reachableCrimeCount,
+        reachabilityRatio,
+        averagePathDistance,
+        averageEuclideanDistance,
+      };
+    });
+
+    const maxScore = Math.max(...scored.map((cell) => cell.score), 0);
+    const minScore = Math.min(...scored.map((cell) => cell.score), 0);
+
+    return scored
+      .map((cell) => ({
+        ...cell,
+        normalizedScore:
+          maxScore === minScore
+            ? 0
+            : (cell.score - minScore) / (maxScore - minScore),
+      }))
+      .sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        if (a.averagePathDistance !== b.averagePathDistance) {
+          return a.averagePathDistance - b.averagePathDistance;
+        }
+        return manhattan(a, crimeCentroid) - manhattan(b, crimeCentroid);
+      });
+  }, [candidateCells, selectedCrimeCells, gridRows, gridCols, crimeCentroid]);
+
+  const topPrediction = candidateScores[0] ?? null;
+
+  const confidenceScore = useMemo(() => {
+    if (!candidateScores.length) return 0;
+    if (candidateScores.length === 1) return 10;
+
+    const first = candidateScores[0].score;
+    const second = candidateScores[1].score;
+    const margin = first > 0 ? Math.max(0, (first - second) / first) : 0;
+    const reachability = candidateScores[0].reachabilityRatio ?? 0;
+
+    return Math.min(10, 10 * (margin * 0.65 + reachability * 0.35));
+  }, [candidateScores]);
+
+  const getCellsNearBest = (radius, limit, label) => {
+    if (!topPrediction) return [];
+
+    return candidateScores
+      .filter(
+        (cell) =>
+          manhattan(cell, topPrediction) <= radius &&
+          !(cell.row === topPrediction.row && cell.col === topPrediction.col)
+      )
+      .slice(0, limit - 1)
+      .map((cell) => ({
+        ...cell,
+        label,
+      }));
+  };
+
+  const predictedCells = useMemo(() => {
+    if (!candidateScores.length) return [];
+
     if (predictedOutput === "Best Criminal Zone") {
-      const free = findFreeCells(1);
-      return free.length ? [{ ...free[0], label: "P" }] : [];
+      return [{ ...candidateScores[0], label: "P" }];
     }
 
     if (predictedOutput === "Top 3 Zones") {
-      const free = findFreeCells(3);
-      return free.map((cell, index) => ({
+      return candidateScores.slice(0, 3).map((cell, index) => ({
         ...cell,
         label: String(index + 1),
       }));
     }
 
     if (predictedOutput === "Hotspot Region") {
-      if (selectedCrimeCells.length > 0) {
-        return selectedCrimeCells.slice(0, Math.min(4, selectedCrimeCells.length)).map((cell) => ({
-          ...cell,
-          label: "H",
-        }));
-      }
-      const free = findFreeCells(4);
-      return free.map((cell) => ({ ...cell, label: "H" }));
+      const best = { ...candidateScores[0], label: "H" };
+      return [best, ...getCellsNearBest(1, 4, "H")];
     }
 
-    if (selectedCrimeCells.length > 0) {
-      const base = selectedCrimeCells.slice(0, Math.min(5, selectedCrimeCells.length)).map((cell) => ({
-        ...cell,
-        label: "A",
-      }));
-      if (base.length >= 3) return base;
-    }
+    const best = { ...candidateScores[0], label: "A" };
+    return [best, ...getCellsNearBest(2, 5, "A")];
+  }, [candidateScores, predictedOutput]);
 
-    const free = findFreeCells(5);
-    return free.map((cell) => ({ ...cell, label: "A" }));
-  };
-
-  const predictedCells = getPredictedCells();
+  const probabilityLookup = useMemo(() => {
+    const map = new Map();
+    candidateScores.forEach((cell) => {
+      map.set(keyOf(cell.row, cell.col), cell.normalizedScore);
+    });
+    return map;
+  }, [candidateScores]);
 
   const pathCells = useMemo(() => {
     if (visualization !== "Path Overlay (A*)") return [];
+    if (!topPrediction) return [];
 
-    const target = predictedCells[0];
-    if (!target) return [];
-
-    const path = [];
+    const collected = [];
 
     selectedCrimeCells.forEach((crime) => {
-      let r = crime.row;
-      let c = crime.col;
+      const path = runAStar(crime, topPrediction);
 
-      while (c !== target.col) {
-        c += c < target.col ? 1 : -1;
-        const key = `${r}-${c}`;
-        if (!occupiedSet.has(key)) {
-          path.push({ row: r, col: c });
-        }
-      }
+      if (!path || path.length === 0) return;
 
-      while (r !== target.row) {
-        r += r < target.row ? 1 : -1;
-        const key = `${r}-${c}`;
-        if (!occupiedSet.has(key)) {
-          path.push({ row: r, col: c });
+      path.forEach((cell, index) => {
+        const key = keyOf(cell.row, cell.col);
+        const isCrime = crimeSet.has(key);
+        const isPredicted =
+          cell.row === topPrediction.row && cell.col === topPrediction.col;
+
+        if (!isCrime && !isPredicted && !obstacleSet.has(key) && index > 0) {
+          collected.push(cell);
         }
-      }
+      });
     });
 
-    return path.filter(
+    return collected.filter(
       (cell, index, self) =>
         self.findIndex((c) => c.row === cell.row && c.col === cell.col) === index
     );
-  }, [visualization, selectedCrimeCells, predictedCells]); // eslint-disable-line
+  }, [visualization, selectedCrimeCells, topPrediction, crimeSet, obstacleSet]);
 
   const isPredictedOverlapAllowed =
     predictedOutput === "Hotspot Region" ||
@@ -1082,33 +1325,29 @@ function ResultPage() {
           "linear-gradient(180deg, rgba(110,235,160,0.98) 0%, rgba(60,210,125,0.92) 100%)";
         classNames += " cell-predicted-green";
       }
+
       border = "1px solid rgba(255,255,255,0.18)";
       boxShadow =
         "0 0 18px rgba(255,255,255,0.08), inset 0 1px 0 rgba(255,255,255,0.12)";
-    } else if (visualization === "Probability Map") {
-      const intensity = ((row + col) % 5) / 5;
-      background = `linear-gradient(180deg, rgba(120,255,185,${0.10 + intensity * 0.18}) 0%, rgba(70,210,130,${0.12 + intensity * 0.26}) 100%)`;
-      border = "1px solid rgba(150,255,210,0.06)";
-      boxShadow = `0 0 ${8 + intensity * 10}px rgba(70,210,130,${0.05 + intensity * 0.10})`;
-    } else if (visualization === "Heatmap Grid") {
-      const intensity = ((row * 3 + col * 2) % 7) / 7;
-      background = `linear-gradient(180deg, rgba(255,160,95,${0.08 + intensity * 0.12}) 0%, rgba(255,105,68,${0.06 + intensity * 0.18}) 100%)`;
-      border = "1px solid rgba(255,180,120,0.05)";
-      boxShadow = `0 0 ${6 + intensity * 10}px rgba(255,120,80,${0.03 + intensity * 0.08})`;
-    } else if (visualization === "Cluster View") {
-      const centerRow = selectedCrimeCells.length ? selectedCrimeCells[0].row : 2;
-      const centerCol = selectedCrimeCells.length ? selectedCrimeCells[0].col : 2;
-      const cluster =
-        row >= Math.max(0, centerRow - 1) &&
-        row <= Math.min(gridRows - 1, centerRow + 1) &&
-        col >= Math.max(0, centerCol - 1) &&
-        col <= Math.min(gridCols - 1, centerCol + 1);
+    } else {
+      const probability = probabilityLookup.get(keyOf(row, col)) ?? 0;
 
-      if (cluster) {
-        background =
-          "linear-gradient(180deg, rgba(255,235,145,0.26) 0%, rgba(255,190,90,0.18) 100%)";
-        border = "1px solid rgba(255,220,130,0.10)";
-        boxShadow = "0 0 14px rgba(255,210,110,0.08)";
+      if (visualization === "Probability Map") {
+        background = `linear-gradient(180deg, rgba(120,255,185,${0.08 + probability * 0.32}) 0%, rgba(70,210,130,${0.10 + probability * 0.34}) 100%)`;
+        border = "1px solid rgba(150,255,210,0.06)";
+        boxShadow = `0 0 ${8 + probability * 14}px rgba(70,210,130,${0.04 + probability * 0.14})`;
+      } else if (visualization === "Heatmap Grid") {
+        background = `linear-gradient(180deg, rgba(255,160,95,${0.06 + probability * 0.26}) 0%, rgba(255,105,68,${0.06 + probability * 0.30}) 100%)`;
+        border = "1px solid rgba(255,180,120,0.05)";
+        boxShadow = `0 0 ${6 + probability * 12}px rgba(255,120,80,${0.03 + probability * 0.12})`;
+      } else if (visualization === "Cluster View" && topPrediction) {
+        const cluster = manhattan({ row, col }, topPrediction) <= 1;
+        if (cluster) {
+          background =
+            "linear-gradient(180deg, rgba(255,235,145,0.26) 0%, rgba(255,190,90,0.18) 100%)";
+          border = "1px solid rgba(255,220,130,0.10)";
+          boxShadow = "0 0 14px rgba(255,210,110,0.08)";
+        }
       }
     }
 
@@ -1136,22 +1375,22 @@ function ResultPage() {
 
     if (predictedOutput === "Top 3 Zones") {
       const text = predictedCells.map((c) => `(${c.row},${c.col})`).join(", ");
-      return `${name} is most likely distributed across the top three candidate zones at ${text} based on the selected crime points, obstacles, and scoring model.`;
+      return `${name} is most likely distributed across the top three candidate zones at ${text} based on Rossmo-style spatial scoring and obstacle-aware A* route analysis.`;
     }
 
     if (predictedOutput === "Hotspot Region") {
-      return `${name} is most likely concentrated within the highlighted hotspot region near the strongest crime activity cluster.`;
+      return `${name} is most likely concentrated within the highlighted hotspot region around the strongest scored zone, derived from reachable crime-site patterns and travel-aware path costs.`;
     }
 
     if (predictedOutput === "Likely Base Area") {
-      return `${name} is most likely operating from the broader highlighted base area, which represents a probable offender anchor region rather than one exact point.`;
+      return `${name} is most likely operating from the broader highlighted base area, representing a probable offender anchor region rather than one exact point.`;
     }
 
-    if (predictedCells.length) {
-      return `${name} is most likely located near the predicted zone at (${predictedCells[0].row},${predictedCells[0].col}) based on the selected crime points, manually placed obstacles, and the Rossmo-inspired A* profiling model.`;
+    if (topPrediction) {
+      return `${name} is most likely located near the predicted zone at (${topPrediction.row},${topPrediction.col}) based on Rossmo-inspired geographic profiling, obstacle-aware A* path distance, and spatial clustering of the selected crime points.`;
     }
 
-    return `${name} could not be assigned a distinct predicted zone because the grid is fully occupied by user-selected cells.`;
+    return `${name} could not be assigned a distinct predicted zone because the remaining free cells are unreachable or the grid is fully occupied.`;
   })();
 
   const interpretationText = (() => {
@@ -1410,7 +1649,7 @@ In this heatmap-style view, the system highlights zones that receive stronger Ro
                   </strong>
                 </div>
                 <div style={summaryBox} className="summary-chip">
-                  Confidence Score: <strong>8.42</strong>
+                  Confidence Score: <strong>{confidenceScore.toFixed(2)}</strong>
                 </div>
               </div>
             </div>
